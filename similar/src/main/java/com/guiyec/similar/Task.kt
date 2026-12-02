@@ -48,6 +48,10 @@ internal data class TaskBlock<Output>(
 }
 
 class Task<Output> {
+    // Tasks complete on OkHttp threads while callers attach blocks from the main thread. The state and
+    // blocks change together under this lock; blocks run outside it so they can attach to other tasks.
+    private val lock = Any()
+    @Volatile
     var state: TaskState = TaskState.Alive
         private set
     private var output: Output? = null
@@ -59,7 +63,9 @@ class Task<Output> {
             value?.let { progressBlock?.invoke(it) }
         }
     internal val blocks: MutableList<TaskBlock<Output>> = mutableListOf()
+    @Volatile
     internal var progressBlock: ((Double) -> Unit)? = null
+    @Volatile
     var cancelBlock: (() -> Unit)? = null
 
     constructor()
@@ -73,26 +79,33 @@ class Task<Output> {
     }
 
     fun complete(output: Output) {
-        if (state == TaskState.Cancelled) return
-        if (state != TaskState.Alive) throw RuntimeException("Invalid state: $state")
-        this.output = output
-        this.state = TaskState.Completed
+        val blocks = synchronized(lock) {
+            if (state == TaskState.Cancelled) return
+            if (state != TaskState.Alive) throw RuntimeException("Invalid state: $state")
+            this.output = output
+            this.state = TaskState.Completed
+            takeBlocks()
+        }
         blocks.forEach { it.invoke(output = output) }
-        clearBlocks()
     }
 
     fun fail(error: RequestError) {
-        if (state == TaskState.Cancelled) return
-        if (state != TaskState.Alive) throw RuntimeException("Invalid state: $state")
-        this.error = error
-        this.state = TaskState.Failed
+        val blocks = synchronized(lock) {
+            if (state == TaskState.Cancelled) return
+            if (state != TaskState.Alive) throw RuntimeException("Invalid state: $state")
+            this.error = error
+            this.state = TaskState.Failed
+            takeBlocks()
+        }
         blocks.forEach { it.invoke(error = error) }
-        clearBlocks()
     }
 
-    internal fun clearBlocks() {
-        blocks.clear()
+    // Call with the lock held.
+    private fun takeBlocks(): List<TaskBlock<Output>> {
+        val blocks = this.blocks.toList()
+        this.blocks.clear()
         cancelBlock = null
+        return blocks
     }
 
     fun progress(block: ((Double) -> Unit)): Task<Output> = progress(null, block)
@@ -117,13 +130,19 @@ class Task<Output> {
     // Sink
 
     fun sink(block: ((Output) -> Unit)): Task<Output> {
-        if (state == TaskState.Failed || state == TaskState.Cancelled) return this
-        val output = output
-        if (output != null) {
-            block.invoke(output)
-        } else {
-            blocks.add(TaskBlock(outputBlock = block))
+        // Completion is read from the state: a Task<T?> can complete with null
+        val output = synchronized(lock) {
+            when (state) {
+                TaskState.Failed, TaskState.Cancelled -> return this
+                TaskState.Alive -> {
+                    blocks.add(TaskBlock(outputBlock = block))
+                    return this
+                }
+                TaskState.Completed -> output
+            }
         }
+        @Suppress("UNCHECKED_CAST")
+        block.invoke(output as Output)
         return this
     }
 
@@ -142,13 +161,17 @@ class Task<Output> {
     // Catch
 
     fun catch(block: ((RequestError) -> Unit)): Task<Output> {
-        if (state == TaskState.Completed || state == TaskState.Cancelled) return this
-        val error = error
-        if (error != null) {
-            block.invoke(error)
-        } else {
-            blocks.add(TaskBlock(errorBlock = block))
+        val error = synchronized(lock) {
+            when (state) {
+                TaskState.Completed, TaskState.Cancelled -> return this
+                TaskState.Alive -> {
+                    blocks.add(TaskBlock(errorBlock = block))
+                    return this
+                }
+                TaskState.Failed -> error!!
+            }
         }
+        block.invoke(error)
         return this
     }
 
@@ -167,12 +190,17 @@ class Task<Output> {
     // Always
 
     fun always(block: (() -> Unit)): Task<Output> {
-        if (state == TaskState.Cancelled) return this
-        if (output != null || error != null) {
-            block.invoke()
-        } else {
-            blocks.add(TaskBlock(alwaysBlock = block))
+        synchronized(lock) {
+            when (state) {
+                TaskState.Cancelled -> return this
+                TaskState.Alive -> {
+                    blocks.add(TaskBlock(alwaysBlock = block))
+                    return this
+                }
+                TaskState.Completed, TaskState.Failed -> Unit
+            }
         }
+        block.invoke()
         return this
     }
 
@@ -189,13 +217,17 @@ class Task<Output> {
     }
 
     fun cancel() {
-        if (state != TaskState.Alive) {
-            Log.i("Task", "Task could not be cancelled, task state: $state)")
-            return
+        val cancelBlock = synchronized(lock) {
+            if (state != TaskState.Alive) {
+                Log.i("Task", "Task could not be cancelled, task state: $state)")
+                return
+            }
+            state = TaskState.Cancelled
+            val cancelBlock = this.cancelBlock
+            takeBlocks()
+            cancelBlock
         }
-        state = TaskState.Cancelled
         cancelBlock?.invoke()
-        clearBlocks()
     }
 
     fun <T> wrap(sinkBlock: ((Output, Task<T>) -> Unit),
