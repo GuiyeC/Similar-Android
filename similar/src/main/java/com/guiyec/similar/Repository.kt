@@ -75,55 +75,76 @@ open class Repository<Output: Any?>(
         }
     var updatedDate: Date? = null
         internal set
+    // Fetches come from the main thread, responses arrive on OkHttp's. Everything below changes under this lock.
+    private val lock = Any()
     private var updateTask: Task<Response>? = null
     private var currentTasks: MutableList<Task<Output>> = mutableListOf()
 
     fun fetch(forceUpdate: Boolean = false): Task<Output> {
-        if (forceUpdate) {
-            data = null
+        val task = synchronized(lock) {
+            if (forceUpdate) {
+                data = null
+            }
+            // Check if data is ready, check expiration?
+            data?.let {
+                return Task(it)
+            }
+            // Save task
+            val task = Task<Output>()
+            currentTasks.add(task)
+            task
         }
-        // Check if data is ready, check expiration?
-        data?.let {
-            return Task(it)
-        }
-        // Save task
-        val task = Task<Output>()
-        currentTasks.add(task)
         task.cancelBlock = {
-            currentTasks.remove(task)
+            synchronized(lock) { currentTasks.remove(task) }
         }
         updateIfNecessary()
         return task
     }
 
     private fun updateIfNecessary() {
-        if (updateTask != null) return
-        val task = taskBuilder() ?: run {
-            Log.d("Repository", "Task not available, will not update")
-            return
+        val task = synchronized(lock) {
+            if (updateTask != null) return
+            val task = taskBuilder() ?: run {
+                Log.d("Repository", "Task not available, will not update")
+                return
+            }
+            updateTask = task
+            task
         }
-        updateTask = task
-            .sink(this::handleResponse)
+        // updateTask is set first and cleared by the handlers, so a task that completes synchronously
+        // (a mock dispatcher, for example) doesn't leave it set forever
+        task.sink(this::handleResponse)
             .catch(this::handleError)
-            .always { updateTask = null }
     }
 
     private fun handleResponse(response: Response) {
-        try {
-            val parsedData = transformBlock(response.data)
-            this.data = parsedData
-            val currentTasks = this.currentTasks.toList()
-            this.currentTasks.clear()
-            currentTasks.forEach { it.complete(parsedData) }
+        val parsedData = try {
+            transformBlock(response.data)
         } catch (error: Exception) {
             handleError(RequestError.DecodingError(error))
+            return
         }
+        val currentTasks = synchronized(lock) {
+            this.data = parsedData
+            updateTask = null
+            takeCurrentTasks()
+        }
+        currentTasks.forEach { it.complete(parsedData) }
     }
 
     private fun handleError(error: RequestError) {
+        val currentTasks = synchronized(lock) {
+            updateTask = null
+            takeCurrentTasks()
+        }
+        currentTasks.forEach { it.fail(error) }
+    }
+
+    // Call with the lock held.
+    private fun takeCurrentTasks(): List<Task<Output>> {
         val currentTasks = this.currentTasks.toList()
         this.currentTasks.clear()
-        currentTasks.forEach { it.fail(error) }
+        return currentTasks
     }
 
     fun <NewOutput: Any> map(mapBlock: (Output) -> NewOutput): Repository<NewOutput> {

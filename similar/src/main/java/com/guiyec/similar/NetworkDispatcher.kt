@@ -13,7 +13,8 @@ import kotlin.math.max
 import kotlin.math.min
 
 open class NetworkDispatcher: Dispatcher {
-    private var tasks: MutableMap<okhttp3.Request, Task<Response>> = mutableMapOf()
+    // Added by the caller's thread, removed by OkHttp's
+    private val tasks: MutableMap<okhttp3.Request, Task<Response>> = java.util.concurrent.ConcurrentHashMap()
     open val clientBuilder: OkHttpClient.Builder = OkHttpClient.Builder()
         .addNetworkInterceptor(Interceptor { chain: Interceptor.Chain ->
             val task = tasks.remove(chain.call().request())
